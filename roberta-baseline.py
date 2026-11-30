@@ -26,9 +26,10 @@ from transformers import (
     set_seed,
 )
 
-MODEL_NAME = "FacebookAI/xlm-roberta-base"
+MODEL_NAME = "jhu-clsp/mmBERT-base" # "FacebookAI/xlm-roberta-base" # CHANGE MODEL
 RAW_FILENAME = "subtask-1-annotations-with-paragraphs.txt"
 TEXT_COLUMN = "paragraph"
+DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
 
 NUM_LABELS = 14
 MAX_LENGTH = 256
@@ -47,7 +48,9 @@ EVAL_BATCH_SIZE = 16
 GRADIENT_ACCUMULATION_STEPS = 2
 
 POS_WEIGHT_POWER = 0.5
-POS_WEIGHT_MAX = 4.0
+POS_WEIGHT_MAX = 1.0 # CHANGE
+FOCAL_LOSS_GAMMA = 2.0 # CHANGE -> set to 0 if you want to remove focal loss
+LABEL_SMOOTHING = 0.05 # CHANGE -> set to 0 if you want to remove label smoothing
 
 CHECKPOINT_THRESHOLD = 0.25
 
@@ -94,7 +97,7 @@ def read_raw_records(root: Path) -> tuple[list[dict], list[tuple]]:
                 labels = [
                     label.strip()
                     for label in row[3:-1]
-                    if label.strip()
+                    if label.strip() and label.strip() != '-' # vcl, dmm, dcm
                 ]
                 paragraph = row[-1].strip()
 
@@ -145,6 +148,19 @@ def prepare_train_dataframe(train_dir: Path) -> tuple[pd.DataFrame, list[str]]:
         f"{len(label_columns)} labels, {len(bad_rows)} skipped rows."
     )
     return df, label_columns
+
+# CHANGE
+def prepare_train_multilingual_dataframe(files, label_columns): # prepare multiling data
+    rows = []
+    for path in files:
+        with open(path, 'r') as f:
+            for row in csv.reader(f, delimiter='\t'):
+                if len(row) < 5: continue # doc, start, end, label, text
+                labels = [i.strip() for i in row[3:-1] if i.strip() != '' and i.strip() != '-']
+                newrow = {i: int(i in labels) for i in label_columns}
+                newrow[TEXT_COLUMN] = row[-1].strip()
+                rows.append(newrow)
+    return pd.DataFrame(rows, columns=[TEXT_COLUMN] + label_columns)
 
 def prepare_test_dataframe(
     test_dir: Path,
@@ -212,7 +228,7 @@ class ParagraphDataset(Dataset):
 
     def __getitem__(self, index):
         encoding = self.tokenizer(
-            self.texts[index],
+            "query: " + self.texts[index], # CHANGE: FOR MODEL T5
             truncation=True,
             max_length=self.max_length,
             padding=False,
@@ -268,14 +284,22 @@ class WeightedMultilabelTrainer(Trainer):
         return_outputs=False,
         num_items_in_batch=None,
     ):
+        # CHANGE
         labels = inputs.pop("labels")
         outputs = model(**inputs)
 
+        targets = labels * (1 - LABEL_SMOOTHING) + LABEL_SMOOTHING / 14
+
         loss = F.binary_cross_entropy_with_logits(
             outputs.logits,
-            labels.float(),
+            targets.float(),
             pos_weight=self.pos_weight.to(outputs.logits.device),
+            reduction="none"
         )
+
+        probabilities = torch.sigmoid(outputs.logits)
+        weights = probabilities * labels + (1 - probabilities) * (1 - labels)
+        loss = ((1 - weights)**FOCAL_LOSS_GAMMA * loss).mean()
 
         return (loss, outputs) if return_outputs else loss
 
@@ -397,12 +421,8 @@ def finetune(
     train_dir: Path,
     model_dir: Path,
     output_dir: Path,
-) -> list[str]:
-    if not torch.cuda.is_available():
-        raise RuntimeError(
-            "--ft requires a CUDA GPU. "
-            "The notebook run being reproduced was GPU-trained."
-        )
+    extra_files=[],
+) -> list[str]: # cuda removed, can be trained on mac
 
     set_all_seeds(TRAINING_SEED)
 
@@ -422,6 +442,11 @@ def finetune(
 
     train_df = full_df.iloc[train_indices].reset_index(drop=True)
     val_df = full_df.iloc[val_indices].reset_index(drop=True)
+
+    # CHANGE
+    if extra_files:
+        extra_df = prepare_train_multilingual_dataframe(extra_files, label_columns)
+        train_df = pd.concat([train_df, train_df, extra_df], ignore_index=True)
 
     print(f"Fine-tuning rows: {len(train_df):,}")
     print(f"Validation rows:  {len(val_df):,}")
@@ -604,6 +629,8 @@ def evaluate_test(
 
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
     model = AutoModelForSequenceClassification.from_pretrained(model_dir)
+    import os
+    labels_list = json.loads(open(os.path.join(model_dir, 'task_metadata.json')).read())['label_columns']
 
     test_dataset = ParagraphDataset(
         test_df,
@@ -655,6 +682,24 @@ def evaluate_test(
     y_pred = (
         probabilities >= threshold
     ).astype(np.int32)
+
+    bad_samples = 2
+    good_samples = 2
+    for _y_true, _y_pred, sample in zip(y_true, y_pred, test_df[TEXT_COLUMN]):
+        if all(_y_true == _y_pred):
+            print('GOOD EXAMPLES')
+            print('Text:', sample)
+            print('Correct labels:', [labels_list[index] for index, i in enumerate(_y_true) if i == 1])
+            print('Predicted labels:', [labels_list[index] for index, i in enumerate(_y_pred) if i == 1])
+            good_samples -= 1
+        else:
+            print('BAD EXAMPLES')
+            print('Text:', sample)
+            print('Correct labels:', [labels_list[index] for index, i in enumerate(_y_true) if i == 1])
+            print('Predicted labels:', [labels_list[index] for index, i in enumerate(_y_pred) if i == 1])
+            bad_samples -= 1
+        if good_samples <= 0 and bad_samples <= 0:
+            break
 
     micro_f1 = f1_score(
         y_true,
@@ -728,6 +773,32 @@ def evaluate_test(
         f"{output_dir / 'test_per_label_metrics.csv'}"
     )
 
+def make_submission_file(dev_dir, model_dir, out_path):
+    metadata = json.load((model_dir / 'task_metadata.json').open())
+    label_columns = metadata['label_columns']
+    max_length = int(metadata.get('max_length', MAX_LENGTH))
+    inference_threshold = float(metadata.get('inference_threshold', INFERENCE_THRESHOLD))
+    outputs, arows = [], []
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model = AutoModelForSequenceClassification.from_pretrained(model_dir).to(DEVICE).eval()
+
+    with (dev_dir / 'subtask-1-participant.txt').open() as f:
+        for row in csv.reader(f, delimiter='\t'):
+            if row and row[0].strip():
+                start, end = int(row[1]), int(row[2])
+                arows.append([[row[0].strip(), start, end], (dev_dir / 'raw-documents' / row[0].strip()).open().read()[start:end].strip()])
+
+    with torch.no_grad():
+        for i in range(0, len(arows), 4):
+            tokens = tokenizer([j[1] for j in arows[i:i+4]], truncation=True, max_length=max_length, padding=True, return_tensors='pt').to(DEVICE)
+            outputs.append(torch.sigmoid(model(**tokens).logits).cpu().numpy() >= inference_threshold)
+
+    with open(out_path, 'w') as wf:
+        for a, p in zip(arows, outputs):
+            k = a[0]
+            predicted_labels = [label_columns[index] for index, i in enumerate(p) if i]
+            wf.write(f'{k[0]}\t{k[1]}\t{k[2]}\t' + '\t'.join(predicted_labels) + '\n')
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description=(
@@ -777,6 +848,9 @@ def parse_args():
         default=Path("output"),
         help="Test prediction/metric folder (default: ./output).",
     )
+    parser.add_argument('--extra-files', nargs='*', type=Path, default=[])
+    parser.add_argument('--submit-dir', type=Path, default='data/3_dev-set-nov-release/EN')
+    parser.add_argument('--submit-out', type=Path, default='sub_EN_subtask1.txt')
 
     return parser.parse_args()
 
@@ -789,6 +863,7 @@ def main():
             train_dir=args.train_dir,
             model_dir=args.model_dir,
             output_dir=args.output_dir,
+            extra_files=args.extra_files
         )
         evaluate_test(
             test_dir=args.test_dir,
@@ -801,6 +876,8 @@ def main():
             model_dir=args.model_dir,
             output_dir=args.output_dir,
         )
+    if args.submit_dir:
+        make_submission_file(args.submit_dir, args.model_dir, args.submit_out)
 
 if __name__ == "__main__":
     main()
